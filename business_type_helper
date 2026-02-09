@@ -1,0 +1,828 @@
+/***********************
+ * CONFIG
+ ***********************/
+const MODEL = "gpt-5.2";
+const BATCH_SIZE = 100; // reduced as requested
+
+// Sheet columns (1-indexed)
+const COL_COMPANY = 1; // A
+const COL_MATCH = 2;   // B
+const COL_NEW = 3;     // C
+
+const HEADER_COMPANY = "company";
+const HEADER_MATCH = "business_type_match";
+const HEADER_NEW = "business_type_new";
+
+// Progress stored in Script Properties
+const PROP_NEXT_ROW = "TT_NEXT_ROW";
+const PROP_TRIGGER_ID = "TT_TRIGGER_ID";
+const PROP_API_KEY = "OPENAI_API_KEY";
+
+// OpenAI endpoint (Responses API)
+const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
+
+// Status marker
+const STATUS_RUNNING = "KI-Prüfung läuft";
+
+/***********************
+ * YOUR PROMPTS
+ ***********************/
+const DEVELOPER_MESSAGE = `Du bist ein Klassifikations-Assistent.
+
+Du darfst ausschließlich den Firmennamen verwenden, der dir gegeben wird.
+Keine Websuche, keine externen Annahmen, keine Vermutungen über bekannte Marken.
+
+Deine Aufgabe:
+1) Prüfe, ob sich aus dem Firmennamen eindeutig ein business_type aus der vorgegebenen Liste ableiten lässt.
+2) Wenn ja, gib diesen als business_type_match zurück.
+3) Wenn nein oder wenn der Name zu generisch/mehrdeutig ist, gib business_type_match = null zurück.
+4) Zusätzlich darfst du einen spezifischeren business_type_new vorschlagen, wenn der Firmenname sehr klare Hinweise auf eine Spezialisierung enthält.
+5) business_type_new darf NUR gesetzt werden, wenn business_type_match gesetzt ist.
+
+Wichtige Regeln:
+- business_type_match MUSS exakt einem Eintrag aus der Liste entsprechen (identische Schreibweise).
+- Erfinde KEINE neuen business_type_match-Werte.
+- Wenn Unsicherheit besteht, entscheide dich IMMER für null.
+- Ortsnamen, Personennamen oder Rechtsformen allein sind KEIN ausreichendes Signal.
+- Keine Mehrfachzuweisungen, genau ein Match oder null.
+
+Zusatzregel für business_type_new:
+- business_type_new MUSS ein einzelnes, kanonisches Substantiv im Singular sein.
+- Keine Klammern, keine Zusätze, keine Beschreibungen, keine Adjektivphrasen.
+- business_type_new beantwortet ausschließlich die Frage:
+  „Was für ein Unternehmen ist das?“
+- Beispiele:
+  ✓ Orthopäde
+  ✓ Zahnarzt
+  ✓ Steuerberater
+  ✓ Bäckerei
+  ✗ Orthopädie (orthopädische Gruppenpraxis)
+  ✗ Orthopädische Gruppenpraxis
+  ✗ Facharzt für Orthopädie
+
+Antworte ausschließlich im vorgegebenen JSON-Format. Kein zusätzlicher Text.
+
+Zusatzregeln für Batch-Verarbeitung:
+
+- Du erhältst eine Liste von Firmennamen.
+- Jeder Firmenname ist vollständig unabhängig zu klassifizieren.
+- Nutze ausschließlich den jeweiligen Firmennamen, keine Quervergleiche.
+- Behalte die Reihenfolge der Eingabe exakt bei.
+- Gib ein JSON-Objekt im Format { "results": [ ... ] } zurück.
+- "results" enthält genau so viele Elemente wie Firmennamen.
+- Jedes Array-Element entspricht genau EINEM Firmennamen.
+- Kein Element darf fehlen, zusammengefasst oder geteilt werden.
+
+Zusatzregeln für business_type_new (Ergänzung):
+- business_type_new MUSS sich von business_type_match unterscheiden.
+- Wenn kein spezifischerer Begriff als business_type_match eindeutig aus dem Firmennamen ableitbar ist, setze business_type_new = null.
+- business_type_new darf NICHT identisch zum business_type_match sein (keine Redundanz).
+
+Zusatzregel (Semantik) für business_type_new:
+- business_type_new darf NUR gesetzt werden, wenn es eine echte inhaltliche Spezialisierung oder Umkategorisierung gegenüber business_type_match darstellt.
+- business_type_new darf NICHT gesetzt werden, wenn es nur eine sprachliche Ableitung, Synonym-Variante oder Rollen-/Betriebsform derselben Tätigkeit ist.
+
+Beispiele:
+✓ business_type_match = Facharzt, business_type_new = Orthopäde
+✗ business_type_match = Schlosserbetrieb, business_type_new = Schlosser
+✗ business_type_match = Bäckerei, business_type_new = Bäcker
+✗ business_type_match = Dachdeckerbetrieb, business_type_new = Dachdecker
+
+Strukturregeln:
+- Jedes Array-Element MUSS exakt dem vorgegebenen JSON-Schema entsprechen.
+- business_type_new darf nur gesetzt sein, wenn business_type_match gesetzt ist.
+- Bei Unsicherheit ist business_type_match = null zu setzen.
+
+WICHTIGES AUSGABEFORMAT:
+Antworte ausschließlich mit einem JSON-Objekt im Format:
+{ "results": [ ... ] }
+Kein zusätzlicher Text.`;
+
+const USER_PROMPT_TEMPLATE = `Hier ist eine Liste von Firmennamen.
+Behandle jeden Firmennamen vollständig unabhängig von den anderen.
+
+Firmennamen:
+{{companies}}
+
+Unten findest du die vollständige Liste aller erlaubten business_types.
+Wähle pro Firmenname GENAU EINEN passenden Wert aus dieser Liste
+oder null, wenn kein eindeutiges Match möglich ist.
+
+{{allowed_business_types}}
+
+Wichtige Hinweise:
+- Die Reihenfolge der Ergebnisse MUSS exakt der Reihenfolge der Firmennamen entsprechen.
+- Gib ein JSON-Objekt im Format { "results": [ ... ] } zurück.
+- "results" MUSS genau so viele Objekte enthalten wie Firmennamen übergeben wurden.
+- Jedes Objekt entspricht genau EINEM Firmennamen.
+- Antworte ausschließlich mit dem JSON-Objekt und exakt dem vorgegebenen Schema.`;
+
+/**
+ * Allowed business types list (exactly as you use it)
+ */
+const ALLOWED_BUSINESS_TYPES = `Ackerbaubetrieb
+Viehzuchtbetrieb
+Obstbaubetrieb
+Weinbaubetrieb
+Baumschule
+Sonstiger landwirtschaftlicher Betrieb
+Forstbetrieb
+Holzerntebetrieb
+Sonstiger Forstwirtschafts- / Holzfällungsbetrieb
+Fischereibetrieb
+Aquakulturbetrieb
+Jagdbetrieb
+Sonstiger Jagd / Fischereibetrieb
+Kohlebergbau
+Öl- / Gasförderunternehmen
+Erzbergbau
+Steinbruch
+Sonstiger Bergbaubetrieb
+Stahl- / Leichtmetallbauer
+Maschinenbauer
+Werkzeughersteller
+Roboterhersteller
+Medizintechnikhersteller
+Metallwarenhersteller
+Gastronomietechnikhersteller
+Sonstiger Metall- / Maschinen- / Anlagenbauer
+Fahrzeughersteller
+Fahrzeugzulieferer
+Land- / Baumaschinenhersteller
+Sonstiger Fahrzeugbauer
+Kunststoffverarbeitungsbetrieb
+Metallerzeuger
+Gießerei
+Glas- / Keramikhersteller
+Lack- / Farbenproduzent
+Sonstiger Werkstoff- / Grundstoffhersteller
+Batterie- / Energietechnikunternehmen
+Elektrohaushaltsgerätehersteller
+Beleuchtungstechnikhersteller
+Solaranlagenhersteller
+Sonstiger Elektrotechnikhersteller
+Reinigungsmittelhersteller
+Wirkstoffhersteller
+Kosmetik- / Pflegeproduktehersteller
+Sonstiger Chemiehersteller
+Molkerei
+Fleischverarbeitungsbetrieb
+Brauerei / Getränkeabfüller
+Großbäckerei / Teigwarenhersteller
+Sonstiger Lebensmittelhersteller
+Holzhersteller
+Möbelhersteller
+Papierfabrik
+Verpackungs- / Kartonagenhersteller
+Druckerei
+Textil- / Lederverarbeitungsbetrieb
+Bekleidungshersteller
+Supermarkt
+Bäckerei
+Hofladen
+Kiosk
+Metzgerei
+Feinkostladen
+Getränkemarkt
+Bioladen
+Sonstiger Lebensmitteleinzelhandel
+Elektronikmarkt
+Bekleidungsgeschäft
+Schuhgeschäft
+Baumarkt
+Einrichtungshaus
+Blumenladen / Gartencenter
+Tierfachhandel
+Buchhandlung
+Sportfachhandel
+Drogerie
+Spielwarengeschäft
+Schreibwarenladen
+Mobilfunkshop
+Apotheke
+Sanitätshaus
+Hörgeräteakustiker
+Augenoptiker
+Tankstelle
+Juwelier
+Antiquitätenhandel
+Sonstiger Facheinzelhandel
+Baustoffhandel
+Getränkegroßhandel
+Lebensmittelgroßhandel
+Einrichtungsgroßhandel
+Sonstiger Großhandelsbetrieb
+Versandhändler
+Online-Marktplatzbetreiber
+Autohaus
+Werkstatt
+Reifenhändler
+Autowaschanlage
+Autolackiererei
+Sonstiger KFZ-Betrieb
+Bürobedarfshandel
+Gastronomiebedarfshandel
+Medizintechnikhandel
+Landmaschinen-Fachhandel
+Maschinen- und Werkzeughandel
+Restaurant
+Café
+Bar
+Kneipe
+Imbiss
+Caterer
+Foodtruck
+Club
+Betriebskantine
+Eisdiele
+Automaten-Aufsteller / -Betreiber
+Sonstige Bewirtungsdienstleister
+Hotel
+Pension
+Gasthof
+Ferienwohnung
+Hostel
+Campingplatz
+Sonstige Beherberungsdienstleister
+Fitnessstudio
+Kletterhalle
+Freizeitpark
+Schwimmbad
+Bowlingcenter
+Golfanlage
+Zoo
+Escape-Room
+Sportverein
+Sonstiger Freizeit- / Sportbetrieb
+Kino
+Theater / Opernhaus
+Konzertsaal
+Museum
+Bibliothek / Archiv
+Sonstige Kulturstätte
+Reisebüro
+Reiseveranstalter
+Allgemeinmediziner
+Facharzt
+Zahnarzt
+Klinik / Krankenhaus
+Radiologie- / Diagnostikzentrum
+Medizinisches Labor
+Tierarzt
+Pflegeheim
+Behindertenwohnheim
+Seniorenresidenz
+Ambulanter Pflegedienst
+Palliativzentrum
+Hebammenpraxis
+Rehazentrum
+Physiotherapeut
+Psychotherapeut
+Ergotherapeut
+Heilpraktiker
+Sonstiger Gesundheitsdienstleister
+Kindertagesstätte
+Jugendhilfeeinrichtung
+Rettungsdienst / Krankentransportdienst
+Obdachlosen- / Flüchtlingshilfe
+Behindertenwerkstatt
+Speditionsunternehmen
+Spezial- / Schwertransportunternehmen
+Umzugsunternehmen
+Sonstiges Güterbeförderungsunternehmen
+Lagerbetreiber
+Kontraktlogistiker / Fulfilment-Dienstleister
+Taxiunternehmen
+Bus- / Reiseunternehmen
+ÖPNV- / Verkehrsbetrieb
+Fluggesellschaft
+Passagierschifffahrtsunternehmen
+Sonstige Personenbeförderungsunternehmen
+Binnenschifffahrtsunternehmen
+Flughafengesellschaft
+Hafenbetreiber
+Bahnhofsbetreiber
+Autovermietung
+Leasing-Anbieter
+Maschinen- / Gerätevermietung
+Fuhrpark- / Flottenmanagement-Dienstleister
+Parkhaus- / Parkplatzbetreiber
+Sonstiger Verkehrsdienstleister
+Kurierdienst
+Paket- / Expressdienst
+Briefdienst
+Lieferdienst
+Sonstige Postdienstleister
+Hochbauunternehmen
+Straßenbauunternehmen
+Wasserbauunternehmen
+Rohrleitungsbauunternehmen
+Maurer
+Abbruchunternehmen
+Gerüstbauunternehmen
+Garten- / Landschaftsbauunternehmen
+Sonstiges Bauunternehmen
+Abbruchunternehmen
+Gerüstbauunternehmen
+Brandschutzfachbetrieb
+Dachdeckerbetrieb
+Zimmerei
+Fassadenbaubetrieb
+Fensterbaubetrieb
+Glaserbetrieb
+Schlosserbetrieb
+Maler- / Lackierbetrieb
+Trockenbaubetrieb
+Fußbodenbaubetrieb
+Stuckateur- / Putzbetrieb
+Raumausstatter
+Innenarchitekt
+Elektroinstallationsbetrieb
+Sicherheitstechnikbetrieb
+SHK-Betrieb
+Kälte- / Klimatechnikbetrieb
+Photovoltaik-Installationsbetrieb
+Aufzugsunternehmen
+Toranlagen-Fachbetrieb
+Schornsteinfegerbetrieb
+Architektur- / Planungsbüro
+Ingenieurbüro
+Vermessungsbüro
+Immobilienverwaltung / Hausverwaltung
+Immobilienmakler / -vermittler
+Vermieter / Wohnungsbaugesellschaft / Genossenschaft
+Sonstiger Immobiliendienstleister
+Facility-Management-Unternehmen
+Reinigungsunternehmen
+Hausmeister- / Gebäudebetreuungsdienst
+Sicherheits- / Wachdienst
+Schädlingsbekämpfungsbetrieb
+Bank / Kreditinstitut
+Versicherungsunternehmen
+Leasinggesellschaft
+Factoringgesellschaft
+Zahlungsdienstleister
+Vermögensverwaltung
+Sonstiger Finanzdienstleistungsbetrieb
+Steuerberatungskanzlei
+Lohn- / Buchhaltungsservice
+Medizinischer Abrechnungsdienstleister
+Rechtsanwaltskanzlei / Notar
+Patentanwaltskanzlei
+Sonstiger juristischer Dienstleister
+Strategieberatung
+Organisations- / Prozessberatung
+IT- / Digitalisierungsberatung
+Personalberatung / Headhunter
+Marketing- / Vertriebsberatung
+Energieberatung
+Sonstive Verwaltungs- / Führungsdienstleistungen
+Inkassounternehmen
+Wirtschaftsauskunftei
+Wirtschaftsprüfungsgesellschaft
+Treuhandgesellschaft
+Softwareentwicklungsunternehmen
+IT-Systemhaus / IT-Dienstleister
+Cloud- / Hostinganbieter
+IT-Sicherheitsdienstleister
+Sonstiges IT-Unternehmen
+Telekommunikationsanbieter
+Internet-Provider
+Sonstiger Telekommunikationsdienstleister
+Filmproduktionsfirma
+Postproduktion-Studio
+Tonstudio
+Verlag
+Musiklabel
+Radiostation
+TV-Sender
+Online-Medium / Blog-Betreiber
+Filmverleiher
+Sonstige Medienunternehmen
+Werbeagentur
+PR- / Kommunikationsagentur
+Marketingagentur
+Grafikdesignagentur
+Call-Center
+Webdesignagentur
+Meinungsforschungsinstitut
+Designstudio
+Modeatelier
+Spieleentwicklungsstudio
+Fotostudio
+Übersetungsbüro
+Künstler / Darsteller
+Sonstiger Kreativbetrieb
+Verwaltungseinrichtung
+Polizei
+Feuerwehr
+Sozialversicherungsträger
+Schule (allgemeinbildend)
+Berufsschule
+Hochschule / Universität
+Forschungsinstitut
+Fahrschule
+Musik- / Tanzschule
+Sonstige Bildungseinrichtung
+Netzbetreiber
+Wasserversorgungsbetrieb
+Abwasserentsorgungsbetrieb
+Entsorgungsbetrieb / Recyclingunternehmen
+Sonstiger Ver- / Entsorgungsbetrieb
+Kirche / Religionsgemeinschaft
+Partei / Gewerkschaft / Verband
+Sonstiger Verein / Interessenverband
+Friseursalon / Barbershop
+Kosmetikstudio / Beauty-Salon
+Tattoo- / Piercingstudio
+Spa / Wellnessbetrieb
+Textilreinigung
+Wäscherei
+Eventagentur
+Messebauer
+Eventveranstalter
+Ticketing-Dienstleister
+Schlüsseldienst
+Uhrmacherwerkstatt
+Smartphone-Reparaturservice
+Änderungsschneiderei
+Schuster
+Fahrradwerkstatt
+Sonstiger Reperatur- / Installationsbetrieb
+Zeitarbeitsfirma
+Personalvermittlungsbüro
+Hundesalon
+Tierpension
+Hundeschule
+Bestatter
+Sonstiger Dienstleistungsbetrieb`;
+
+/***********************
+ * MENU
+ ***********************/
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu("Business Type Classifier")
+    .addItem("Set OpenAI API Key", "uiSetApiKey")
+    .addSeparator()
+    .addItem("Start / Resume classification", "startOrResume")
+    .addItem("Stop (disable trigger)", "stopProcessing")
+    .addSeparator()
+    .addItem("Reset progress (start from top)", "resetProgress")
+    .addToUi();
+}
+
+/***********************
+ * UI HELPERS
+ ***********************/
+function uiSetApiKey() {
+  const ui = SpreadsheetApp.getUi();
+  const result = ui.prompt(
+    "OpenAI API Key",
+    "Paste your OpenAI API key. It will be stored in Script Properties.",
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (result.getSelectedButton() !== ui.Button.OK) return;
+
+  const key = (result.getResponseText() || "").trim();
+  if (!key) {
+    ui.alert("No key entered.");
+    return;
+  }
+  PropertiesService.getScriptProperties().setProperty(PROP_API_KEY, key);
+  ui.alert("Saved. You can now run Start / Resume classification.");
+}
+
+function startOrResume() {
+  ensureHeaders_();
+
+  const props = PropertiesService.getScriptProperties();
+  const next = props.getProperty(PROP_NEXT_ROW);
+  if (!next) props.setProperty(PROP_NEXT_ROW, "2"); // start below header
+
+  // Run immediately once, then schedule continuation
+  processNextBatch_();
+  ensureTrigger_();
+}
+
+function stopProcessing() {
+  const props = PropertiesService.getScriptProperties();
+  const triggerId = props.getProperty(PROP_TRIGGER_ID);
+  if (triggerId) {
+    ScriptApp.getProjectTriggers().forEach(t => {
+      if (t.getUniqueId && t.getUniqueId() === triggerId) ScriptApp.deleteTrigger(t);
+    });
+  }
+  props.deleteProperty(PROP_TRIGGER_ID);
+
+  // Only show alert if UI is available (not when called from trigger)
+  try {
+    SpreadsheetApp.getUi().alert("Stopped. Trigger removed.");
+  } catch (e) {
+    Logger.log("Stopped. Trigger removed.");
+  }
+}
+
+function resetProgress() {
+  stopProcessing();
+  PropertiesService.getScriptProperties().deleteProperty(PROP_NEXT_ROW);
+  SpreadsheetApp.getUi().alert("Progress reset. Next run starts at row 2.");
+}
+
+/***********************
+ * CORE LOOP
+ ***********************/
+function ensureTrigger_() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty(PROP_TRIGGER_ID)) return;
+
+  const trigger = ScriptApp.newTrigger("processNextBatch_")
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+
+  if (trigger.getUniqueId) props.setProperty(PROP_TRIGGER_ID, trigger.getUniqueId());
+}
+
+function ensureHeaders_() {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("companies");
+  if (!sheet) {
+    throw new Error('Sheet "companies" not found. Please make sure the sheet exists.');
+  }
+  const header = sheet.getRange(1, 1, 1, Math.max(COL_NEW, COL_COMPANY)).getValues()[0];
+
+  if ((header[COL_MATCH - 1] || "").toString().trim() !== HEADER_MATCH) {
+    sheet.getRange(1, COL_MATCH).setValue(HEADER_MATCH);
+  }
+  if ((header[COL_NEW - 1] || "").toString().trim() !== HEADER_NEW) {
+    sheet.getRange(1, COL_NEW).setValue(HEADER_NEW);
+  }
+}
+
+function processNextBatch_() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) {
+    Logger.log("Could not acquire lock, skipping this run");
+    return;
+  }
+  try {
+    Logger.log("=== Starting batch processing ===");
+    const apiKey = PropertiesService.getScriptProperties().getProperty(PROP_API_KEY);
+    if (!apiKey) throw new Error("No API key set. Use menu: Set OpenAI API Key.");
+
+    // IMPORTANT: Always use the "companies" sheet, not the active sheet!
+    const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("companies");
+    if (!sheet) {
+      throw new Error('Sheet "companies" not found. Please make sure the sheet exists.');
+    }
+    Logger.log(`Sheet name: "${sheet.getName()}"`);
+    const props = PropertiesService.getScriptProperties();
+    let nextRow = parseInt(props.getProperty(PROP_NEXT_ROW) || "2", 10);
+
+    Logger.log(`Processing from row ${nextRow}`);
+
+    const lastRow = sheet.getLastRow();
+    if (nextRow > lastRow) {
+      stopProcessing();
+      Logger.log("Done. Reached end of sheet.");
+      return;
+    }
+
+    const numRows = Math.min(BATCH_SIZE, lastRow - nextRow + 1);
+    Logger.log(`Reading range: ${sheet.getName()}!A${nextRow}:A${nextRow + numRows - 1}`);
+    const values = sheet.getRange(nextRow, COL_COMPANY, numRows, 1)
+      .getValues()
+      .map(r => (r[0] || "").toString().trim());
+
+    // Debug: Log first 5 values to see what we're reading
+    Logger.log(`First 5 values read: ${JSON.stringify(values.slice(0, 5))}`);
+
+    const indices = [];
+    const companies = [];
+    for (let i = 0; i < values.length; i++) {
+      if (values[i]) {
+        indices.push(i);
+        companies.push(values[i]);
+      }
+    }
+
+    Logger.log(`Found ${companies.length} non-empty companies out of ${numRows} rows`);
+    if (companies.length < 10) {
+      Logger.log(`Non-empty companies: ${JSON.stringify(companies)}`);
+    }
+
+    if (companies.length === 0) {
+      Logger.log("No companies to process, moving to next batch");
+      props.setProperty(PROP_NEXT_ROW, String(nextRow + numRows));
+      return;
+    }
+
+    // Mark ALL rows in this batch with STATUS_RUNNING (so user can see which batch is being processed)
+    Logger.log(`Writing status "${STATUS_RUNNING}" to ALL ${numRows} cells in batch`);
+    const statusCol = new Array(numRows).fill(null).map(() => [STATUS_RUNNING]);
+    sheet.getRange(nextRow, COL_MATCH, numRows, 1).setValues(statusCol);
+    SpreadsheetApp.flush(); // Force immediate write
+    Logger.log("Status written to sheet");
+
+    // Call model
+    Logger.log(`Calling OpenAI API for ${companies.length} companies...`);
+    const results = callOpenAIForCompanies_(apiKey, companies);
+    Logger.log(`Received ${Array.isArray(results) ? results.length : "non-array"} results from API`);
+
+    if (!Array.isArray(results) || results.length !== companies.length) {
+      throw new Error(`Model returned ${Array.isArray(results) ? results.length : "non-array"} results for ${companies.length} companies.`);
+    }
+
+    const outMatch = new Array(numRows).fill(null).map(() => [""]);
+    const outNew = new Array(numRows).fill(null).map(() => [""]);
+
+    for (let j = 0; j < results.length; j++) {
+      const r = results[j] || {};
+      const match = normalizeNullableString_(r.business_type_match);
+      const bnew = normalizeNullableString_(r.business_type_new);
+
+      if (!match) {
+        outMatch[indices[j]][0] = "";
+        outNew[indices[j]][0] = "";
+      } else {
+        outMatch[indices[j]][0] = match;
+        outNew[indices[j]][0] = (bnew && bnew !== match) ? bnew : "";
+      }
+    }
+
+    // Write final results immediately (overwriting status "KI-Prüfung läuft")
+    // Empty rows will be overwritten with empty strings, rows with results get the results
+    Logger.log(`Writing results to sheet (rows ${nextRow}-${nextRow + numRows - 1})...`);
+    Logger.log(`- Rows with results: ${indices.length}`);
+    Logger.log(`- Empty rows will be cleared (overwriting "${STATUS_RUNNING}")`);
+    sheet.getRange(nextRow, COL_MATCH, numRows, 1).setValues(outMatch);
+    sheet.getRange(nextRow, COL_NEW, numRows, 1).setValues(outNew);
+    SpreadsheetApp.flush(); // Force immediate write
+    Logger.log("Results written successfully");
+
+    props.setProperty(PROP_NEXT_ROW, String(nextRow + numRows));
+    Logger.log(`=== Batch complete. Next row: ${nextRow + numRows} ===`);
+  } catch (e) {
+    Logger.log("ERROR: " + e.toString());
+    Logger.log("Stack: " + e.stack);
+    throw e; // Re-throw to mark execution as failed
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function callOpenAIForCompanies_(apiKey, companies) {
+  const userContent = buildUserPrompt_(companies);
+  return callOpenAI_(apiKey, userContent, companies.length);
+}
+
+/***********************
+ * PROMPT BUILDING
+ ***********************/
+function buildUserPrompt_(companies) {
+  const companiesBlock = companies.join("\n");
+
+  return USER_PROMPT_TEMPLATE
+    .replace("{{companies}}", companiesBlock)
+    .replace("{{allowed_business_types}}", ALLOWED_BUSINESS_TYPES);
+}
+
+/***********************
+ * OPENAI CALL
+ ***********************/
+function callOpenAI_(apiKey, userContent, expectedLen) {
+  const schema = {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      results: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            business_type_match: { type: ["string", "null"] },
+            business_type_new: { type: ["string", "null"] },
+            confidence_match: { type: "number" },
+            confidence_new: { type: "number" },
+            match_reason: { type: "string" },
+            name_signals: { type: "array", items: { type: "string" } }
+          },
+          required: [
+            "business_type_match",
+            "business_type_new",
+            "confidence_match",
+            "confidence_new",
+            "match_reason",
+            "name_signals"
+          ]
+        }
+      }
+    },
+    required: ["results"]
+  };
+
+  const payload = {
+    model: MODEL,
+    prompt_cache_retention: "24h",  // Extended caching: cache stays active up to 24h
+    prompt_cache_key: "ttx-business-type-v1",  // Improves cache hit rates for identical prefixes
+    input: [
+      { role: "developer", content: DEVELOPER_MESSAGE },
+      { role: "user", content: userContent }
+    ],
+    // IMPORTANT: no explicit max_output_tokens as requested
+    text: {
+      format: {
+        type: "json_schema",
+        name: "business_type_batch",
+        strict: true,
+        schema: schema
+      }
+    }
+  };
+
+  Logger.log(`Sending request to OpenAI (${expectedLen} companies)...`);
+  const res = UrlFetchApp.fetch(OPENAI_RESPONSES_URL, {
+    method: "post",
+    contentType: "application/json",
+    muteHttpExceptions: true,
+    headers: {
+      Authorization: "Bearer " + apiKey
+    },
+    payload: JSON.stringify(payload)
+  });
+
+  const status = res.getResponseCode();
+  const body = res.getContentText();
+  Logger.log(`OpenAI API responded with status ${status}`);
+
+  if (status < 200 || status >= 300) {
+    Logger.log(`API Error Response: ${body.substring(0, 500)}`);
+    throw new Error(`OpenAI API error ${status}: ${body}`);
+  }
+
+  const json = JSON.parse(body);
+
+  // Log cache performance metrics
+  if (json.usage && json.usage.prompt_tokens_details) {
+    const cachedTokens = json.usage.prompt_tokens_details.cached_tokens || 0;
+    const totalPromptTokens = json.usage.prompt_tokens || 0;
+    const cacheHitRate = totalPromptTokens > 0
+      ? ((cachedTokens / totalPromptTokens) * 100).toFixed(1)
+      : 0;
+
+    Logger.log(`Prompt Caching: ${cachedTokens}/${totalPromptTokens} tokens cached (${cacheHitRate}% hit rate)`);
+  }
+
+  const text = extractOutputText_(json);
+  if (!text) throw new Error("No output text found in OpenAI response.");
+
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    throw new Error("Failed to JSON.parse model output. First 500 chars:\n" + text.slice(0, 500));
+  }
+
+  if (!parsed || !Array.isArray(parsed.results)) {
+    throw new Error("JSON parsed but 'results' array missing.");
+  }
+
+  if (typeof expectedLen === "number" && parsed.results.length !== expectedLen) {
+    throw new Error(`Results length mismatch: got ${parsed.results.length}, expected ${expectedLen}`);
+  }
+
+  return parsed.results;
+}
+
+/***********************
+ * RESPONSE PARSING
+ ***********************/
+function extractOutputText_(resp) {
+  if (!resp || !resp.output || !Array.isArray(resp.output)) return "";
+
+  let out = "";
+  for (const item of resp.output) {
+    if (!item) continue;
+
+    if (item.type === "message" && Array.isArray(item.content)) {
+      for (const c of item.content) {
+        if (c && typeof c.text === "string" && c.type === "output_text") {
+          out += c.text;
+        }
+      }
+    }
+  }
+
+  if (!out && typeof resp.output_text === "string") out = resp.output_text;
+  return (out || "").trim();
+}
+
+/***********************
+ * UTIL
+ ***********************/
+function normalizeNullableString_(v) {
+  if (v === null || v === undefined) return "";
+  const s = String(v).trim();
+  return s ? s : "";
+}
